@@ -25,7 +25,7 @@ import { useTickerProfileContext } from "@/components/common/TickerProfileProvid
 import { Sparkline } from "@/components/Sparkline";
 import { ChartModal } from "@/components/ChartModal";
 import { useSparklines, useWheelUpdates } from "@/hooks";
-import { Plus, X, ChevronDown, ChevronUp, Loader2, Check, Vault, TrendingUp, TrendingUpDown, PercentCircle, CircleDot, RefreshCw, ShoppingCart } from "lucide-react";
+import { Plus, X, ChevronDown, ChevronUp, Loader2, Check, Vault, TrendingUp, TrendingUpDown, PercentCircle, CircleDot, RefreshCw, ShoppingCart, Clock } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
 import { scannerApi } from "@/api/scanner";
 import type { ScannerCriteria } from "@assup/shared";
@@ -114,6 +114,52 @@ function wheelLegToClosePosition(
   };
 }
 
+/** A single-leg option order with the contract details needed to show and edit it. */
+type WheelOptionOrder = Order & { right: "C" | "P"; strike: number; expiry: string };
+
+function isWheelOptionOrder(o: Order): o is WheelOptionOrder {
+  return o.secType === "OPT" && (o.right === "C" || o.right === "P") && o.strike != null && !!o.expiry;
+}
+
+/**
+ * Describe an order's contract in the shape ClosePositionDialog expects. There is
+ * no position behind it, so cost basis and P&L are zero; the sign of quantity
+ * mirrors the order side (the dialog takes the side from the order itself).
+ */
+function orderToContractPosition(o: WheelOptionOrder): CurrentOptionPosition {
+  return {
+    symbol: o.symbol,
+    conId: o.conId || undefined,
+    displayName: o.displayName,
+    underlying: o.symbol,
+    strike: o.strike,
+    expiry: o.expiry,
+    right: o.right,
+    quantity: o.action === "SELL" ? o.quantity : -o.quantity,
+    avgCost: 0,
+    marketPrice: 0,
+    marketValue: 0,
+    unrealizedPnl: 0,
+    projectedProfit: 0,
+  };
+}
+
+/** Wheel label for an order's leg: CSP/CC when selling, Long PUT/CALL when buying. */
+function orderLegLabel(o: WheelOptionOrder): string {
+  const leg = o.action === "SELL"
+    ? (o.right === "P" ? "CSP" : "CC")
+    : (o.right === "P" ? "Long PUT" : "Long CALL");
+  return `${leg} ${formatShortExpiry(o.expiry)} $${o.strike}`;
+}
+
+function remainingQuantity(o: Order): number {
+  return Math.max(0, o.quantity - o.filledQuantity);
+}
+
+function daysUntil(isoDate: string): number {
+  return Math.max(0, Math.ceil((new Date(isoDate).getTime() - Date.now()) / 86_400_000));
+}
+
 export function WheelPage() {
   const [data, setData] = useState<WheelListResponse | null>(
     () => readCache<WheelListResponse>(CACHE_KEYS.tickers)
@@ -134,6 +180,32 @@ export function WheelPage() {
   const [chartSymbol, setChartSymbol] = useState<string | null>(null);
   const [filter, setFilter] = useState("");
   const filterRef = useRef<HTMLInputElement>(null);
+  const [openOrders, setOpenOrders] = useState<Order[]>([]);
+
+  // Working orders come straight from TWS; without a connection the page still
+  // renders from cache, so a failure here only hides the order markers.
+  const loadOrders = useCallback(() => {
+    api.orders.list()
+      .then(setOpenOrders)
+      .catch((err) => {
+        console.error("Failed to load open orders:", err);
+        setOpenOrders([]);
+      });
+  }, []);
+
+  const ordersBySymbol = useMemo(() => {
+    const map = new Map<string, WheelOptionOrder[]>();
+    for (const o of openOrders) {
+      if (!isWheelOptionOrder(o)) continue;
+      const list = map.get(o.symbol) ?? [];
+      list.push(o);
+      map.set(o.symbol, list);
+    }
+    for (const list of map.values()) {
+      list.sort((a, b) => a.expiry.localeCompare(b.expiry) || a.strike - b.strike);
+    }
+    return map;
+  }, [openOrders]);
 
   // Global keyboard capture: typing letters focuses the filter input automatically
   useEffect(() => {
@@ -190,6 +262,7 @@ export function WheelPage() {
   }, [data?.tickers, prefetch]);
 
   const loadData = useCallback(async () => {
+    loadOrders();
     try {
       setLoading((prev) => prev && readCache(CACHE_KEYS.tickers) === null);
       const wheelData = await api.wheel.list({ includeSuggestions: false });
@@ -214,7 +287,7 @@ export function WheelPage() {
         writeCache(CACHE_KEYS.suggestions, res.suggestions);
       })
       .catch((err) => console.error("Failed to load wheel suggestions:", err));
-  }, []);
+  }, [loadOrders]);
 
   useEffect(() => {
     loadData();
@@ -313,6 +386,8 @@ export function WheelPage() {
         sparklineLoading={sparkline.loading}
         sparklineError={sparkline.error}
         onChartClick={() => setChartSymbol(ticker.symbol)}
+        orders={ordersBySymbol.get(ticker.symbol) ?? EMPTY_ORDERS}
+        onOrdersChanged={loadOrders}
       />
     );
   };
@@ -512,6 +587,79 @@ export function WheelPage() {
   );
 }
 
+const EMPTY_ORDERS: WheelOptionOrder[] = [];
+
+/**
+ * Header-column marker for working sell orders on one side of the wheel.
+ * Clock icon, "order" wording and dashed underline/outline set it apart from a filled position.
+ * `compact` is the inline pill used when the column already shows a position.
+ */
+function WorkingOrderMarker({
+  orders,
+  compact,
+  onEdit,
+  onShowAll,
+}: {
+  orders: WheelOptionOrder[];
+  compact: boolean;
+  onEdit: (order: WheelOptionOrder) => void;
+  onShowAll: () => void;
+}) {
+  if (orders.length === 0) return null;
+  const first = orders[0];
+  const single = orders.length === 1;
+  const handleClick = (e: React.MouseEvent) => {
+    e.stopPropagation();
+    if (single) onEdit(first);
+    else onShowAll();
+  };
+  const title = single
+    ? `Working order, not filled yet: ${first.action} ${remainingQuantity(first)} ${first.displayName} @ ${formatCurrency(first.limitPrice ?? 0)}${first.tif ? ` ${first.tif}` : ""} (${first.status}). Click to edit.`
+    : `${orders.length} working orders, not filled yet. Click to see them.`;
+
+  if (compact) {
+    return (
+      <button
+        type="button"
+        onClick={handleClick}
+        title={title}
+        className="ml-1 inline-flex items-center gap-0.5 rounded border border-dashed border-muted-foreground/50 px-1 text-[10px] leading-4 text-muted-foreground hover:bg-muted hover:text-foreground"
+      >
+        <Clock className="h-2.5 w-2.5" />
+        {single ? "order" : `${orders.length} orders`}
+      </button>
+    );
+  }
+
+  // Same two-line shape, fonts and colors as a position cell so it lines up with
+  // the columns. What marks it as an order: the clock, "Sell @ price" with a
+  // dashed underline where a position shows colored P&L. Kept as short as a
+  // position cell so it fits the column; tif and status are in the tooltip.
+  return (
+    <button
+      type="button"
+      onClick={handleClick}
+      title={title}
+      className="group/order block w-full text-right"
+    >
+      <div className="flex items-center justify-end gap-1 whitespace-nowrap text-xs text-muted-foreground">
+        <Clock className="h-3 w-3 shrink-0" />
+        {orderLegLabel(first)}
+        {remainingQuantity(first) > 1 && <> x{remainingQuantity(first)}</>}
+      </div>
+      <div className="whitespace-nowrap font-semibold tabular-nums underline decoration-muted-foreground/60 decoration-dashed decoration-1 underline-offset-4 group-hover/order:decoration-foreground">
+        {single ? (
+          <>
+            {first.action === "SELL" ? "Sell" : "Buy"} @ {formatCurrency(first.limitPrice ?? 0)}
+          </>
+        ) : (
+          <>{orders.length} orders</>
+        )}
+      </div>
+    </button>
+  );
+}
+
 function MetricCard({
   label,
   value,
@@ -545,6 +693,8 @@ function WheelTickerCard({
   sparklineLoading,
   sparklineError,
   onChartClick,
+  orders,
+  onOrdersChanged,
 }: {
   ticker: WheelTickerSummary;
   isExpanded: boolean;
@@ -554,9 +704,20 @@ function WheelTickerCard({
   sparklineLoading: boolean;
   sparklineError: boolean;
   onChartClick: () => void;
+  orders: WheelOptionOrder[];
+  onOrdersChanged: () => void;
 }) {
   const [scanState, setScanState] = useState<Record<string, "loading" | "done">>({});
   const [builderOpen, setBuilderOpen] = useState(false);
+  const [editingOrder, setEditingOrder] = useState<WheelOptionOrder | null>(null);
+
+  // Header shows sell orders only: they open (or add to) a wheel leg. Buy orders
+  // that close a leg appear next to that leg in the expanded positions table.
+  const sellPutOrders = orders.filter((o) => o.action === "SELL" && o.right === "P");
+  const sellCallOrders = orders.filter((o) => o.action === "SELL" && o.right === "C");
+  const showAllOrders = () => {
+    if (!isExpanded) onToggle();
+  };
 
   const startScanJob = async (symbol: string, optionType: "PUT" | "CALL") => {
     const key = `${symbol}:${optionType}`;
@@ -673,7 +834,7 @@ function WheelTickerCard({
             </div>
             {/* CC column */}
             <div className="text-right border-l border-border pl-4">
-              {ticker.activePhases?.includes("cc_open") && (
+              {ticker.activePhases?.includes("cc_open") ? (
                 <>
                   <div className="text-xs text-muted-foreground whitespace-nowrap">
                     CC{ticker.activeOptions?.nearestCall && (
@@ -682,6 +843,7 @@ function WheelTickerCard({
                     {(ticker.activeOptions?.totalCallContracts ?? 0) > 1 && (
                       <> x{ticker.activeOptions!.totalCallContracts}</>
                     )}
+                    <WorkingOrderMarker orders={sellCallOrders} compact onEdit={setEditingOrder} onShowAll={showAllOrders} />
                   </div>
                   <div className={`font-semibold ${ticker.activeOptions?.callsPnL != null ? (ticker.activeOptions.callsPnL >= 0 ? "text-green-600" : "text-red-600") : ""}`}>
                     {ticker.activeOptions?.callsPnL != null ? (
@@ -694,11 +856,13 @@ function WheelTickerCard({
                     ) : "—"}
                   </div>
                 </>
+              ) : (
+                <WorkingOrderMarker orders={sellCallOrders} compact={false} onEdit={setEditingOrder} onShowAll={showAllOrders} />
               )}
             </div>
             {/* CSP column */}
             <div className="text-right border-l border-border pl-4">
-              {ticker.activePhases?.includes("csp_open") && (
+              {ticker.activePhases?.includes("csp_open") ? (
                 <>
                   <div className="text-xs text-muted-foreground whitespace-nowrap">
                     CSP{ticker.activeOptions?.nearestPut && (
@@ -707,6 +871,7 @@ function WheelTickerCard({
                     {(ticker.activeOptions?.totalPutContracts ?? 0) > 1 && (
                       <> x{ticker.activeOptions!.totalPutContracts}</>
                     )}
+                    <WorkingOrderMarker orders={sellPutOrders} compact onEdit={setEditingOrder} onShowAll={showAllOrders} />
                   </div>
                   <div className={`font-semibold ${ticker.activeOptions?.putsPnL != null ? (ticker.activeOptions.putsPnL >= 0 ? "text-green-600" : "text-red-600") : ""}`}>
                     {ticker.activeOptions?.putsPnL != null ? (
@@ -719,6 +884,8 @@ function WheelTickerCard({
                     ) : "—"}
                   </div>
                 </>
+              ) : (
+                <WorkingOrderMarker orders={sellPutOrders} compact={false} onEdit={setEditingOrder} onShowAll={showAllOrders} />
               )}
             </div>
           </div>
@@ -819,7 +986,12 @@ function WheelTickerCard({
       </CardHeader>
       {isExpanded && (
         <CardContent>
-          <WheelTickerDetail symbol={ticker.symbol} />
+          <WheelTickerDetail
+            symbol={ticker.symbol}
+            orders={orders}
+            onOrdersChanged={onOrdersChanged}
+            onEditOrder={setEditingOrder}
+          />
         </CardContent>
       )}
       <OptionsBuilderDialog
@@ -828,13 +1000,32 @@ function WheelTickerCard({
         symbol={ticker.symbol}
         onOrderPlaced={() => {
           setBuilderOpen(false);
+          onOrdersChanged();
         }}
+      />
+      <ClosePositionDialog
+        open={!!editingOrder}
+        onOpenChange={(open) => { if (!open) setEditingOrder(null); }}
+        position={editingOrder ? orderToContractPosition(editingOrder) : null}
+        existingOrder={editingOrder}
+        orderOnly
+        onOrderPlaced={onOrdersChanged}
       />
     </Card>
   );
 }
 
-function WheelTickerDetail({ symbol }: { symbol: string }) {
+function WheelTickerDetail({
+  symbol,
+  orders,
+  onOrdersChanged,
+  onEditOrder,
+}: {
+  symbol: string;
+  orders: WheelOptionOrder[];
+  onOrdersChanged: () => void;
+  onEditOrder: (order: WheelOptionOrder) => void;
+}) {
   const cacheKey = CACHE_KEYS.detail(symbol);
   const [detail, setDetail] = useState<import("@assup/shared").WheelTickerDetail | null>(
     () => readCache<import("@assup/shared").WheelTickerDetail>(cacheKey)
@@ -842,7 +1033,6 @@ function WheelTickerDetail({ symbol }: { symbol: string }) {
   const [loading, setLoading] = useState(() => readCache(cacheKey) === null);
   const [selectedCycleNumber, setSelectedCycleNumber] = useState<number | null>(null);
   const [showAllCycles, setShowAllCycles] = useState(false);
-  const [openOrders, setOpenOrders] = useState<Order[]>([]);
   const [closePosition, setClosePosition] = useState<CurrentOptionPosition | null>(null);
   const [existingOrderForDialog, setExistingOrderForDialog] = useState<Order | null>(null);
   const [rollPosition, setRollPosition] = useState<RollablePosition | null>(null);
@@ -858,16 +1048,9 @@ function WheelTickerDetail({ symbol }: { symbol: string }) {
       .finally(() => setLoading(false));
   }, [symbol, cacheKey]);
 
-  const loadOrders = useCallback(() => {
-    api.orders.list()
-      .then(setOpenOrders)
-      .catch(() => setOpenOrders([]));
-  }, []);
-
   useEffect(() => {
     loadDetail();
-    loadOrders();
-  }, [loadDetail, loadOrders]);
+  }, [loadDetail]);
 
   if (loading) {
     return <div className="py-4 text-center text-muted-foreground">Loading...</div>;
@@ -890,7 +1073,7 @@ function WheelTickerDetail({ symbol }: { symbol: string }) {
   const selectedCycle = allCycles.find((c) => c.cycleNumber === selectedCycleNumber)
     || allCycles[0];
 
-  const hasPositions = detail.livePositions?.length > 0;
+  const hasPositions = detail.livePositions?.length > 0 || orders.length > 0;
 
   const cycleList = allCycles.length > 0 ? (
     <div className="overflow-hidden rounded-lg border bg-card">
@@ -927,9 +1110,10 @@ function WheelTickerDetail({ symbol }: { symbol: string }) {
       {hasPositions ? (
         <div className="grid grid-cols-[1.4fr_1fr] gap-6 items-start">
           <ActivePositions
-            positions={detail.livePositions}
+            positions={detail.livePositions ?? []}
             symbol={symbol}
-            openOrders={openOrders}
+            openOrders={orders}
+            onEditOrder={onEditOrder}
             onClosePosition={(pos, order) => {
               setClosePosition(pos);
               setExistingOrderForDialog(order);
@@ -962,7 +1146,7 @@ function WheelTickerDetail({ symbol }: { symbol: string }) {
         position={closePosition}
         existingOrder={existingOrderForDialog}
         onOrderPlaced={() => {
-          loadOrders();
+          onOrdersChanged();
           loadDetail();
         }}
       />
@@ -971,7 +1155,7 @@ function WheelTickerDetail({ symbol }: { symbol: string }) {
         open={!!rollPosition}
         onOpenChange={(open) => { if (!open) setRollPosition(null); }}
         position={rollPosition}
-        onOrderPlaced={() => loadOrders()}
+        onOrderPlaced={onOrdersChanged}
       />
     </div>
   );
@@ -1047,12 +1231,14 @@ function ActivePositions({
   positions,
   symbol,
   openOrders,
+  onEditOrder,
   onClosePosition,
   onRoll,
 }: {
   positions: WheelLivePosition[];
   symbol: string;
-  openOrders: Order[];
+  openOrders: WheelOptionOrder[];
+  onEditOrder: (order: WheelOptionOrder) => void;
   onClosePosition: (pos: CurrentOptionPosition, existingOrder: Order | null) => void;
   onRoll: (pos: RollablePosition) => void;
 }) {
@@ -1085,13 +1271,23 @@ function ActivePositions({
     </td>
   );
 
+  // A BUY order on a short leg's contract closes that leg: it shows in the
+  // leg's action cell. Every other order is a working order of its own.
+  const findCloseOrder = (closeTarget: CurrentOptionPosition) =>
+    openOrders.find((o) => o.action === "BUY" && o.displayName === closeTarget.displayName);
+  const closeOrderIds = new Set<number>();
+  for (const p of positions) {
+    const closeTarget = wheelLegToClosePosition(symbol, p);
+    const closeOrder = closeTarget && findCloseOrder(closeTarget);
+    if (closeOrder) closeOrderIds.add(closeOrder.orderId);
+  }
+  const workingOrders = openOrders.filter((o) => !closeOrderIds.has(o.orderId));
+
   // Action cell: Close button, or "price x qty / Adjust" when a close order exists
   const renderActionCell = (p: WheelLivePosition) => {
     const closeTarget = wheelLegToClosePosition(symbol, p);
     if (!closeTarget) return <td className="px-2 py-2" />;
-    const matchingOrder = openOrders.find(
-      (o) => o.action === "BUY" && o.secType === "OPT" && o.displayName === closeTarget.displayName
-    );
+    const matchingOrder = findCloseOrder(closeTarget);
     return (
       <td className="px-2 py-2 text-right whitespace-nowrap">
         {p.conId != null && (
@@ -1221,6 +1417,60 @@ function ActivePositions({
               {renderActionCell(p)}
             </tr>
           ))}
+          {workingOrders.length > 0 && (
+            <tr className={positions.length > 0 ? "border-t" : ""}>
+              <td colSpan={7} className="px-3 pt-2 pb-1 text-[11px] uppercase tracking-wide text-muted-foreground/60">
+                <Clock className="mr-1 inline h-3 w-3 align-[-2px]" />
+                Working orders · not filled
+              </td>
+            </tr>
+          )}
+          {workingOrders.map((o) => {
+            const remaining = remainingQuantity(o);
+            const premiumIfWorthless = o.action === "SELL" ? (o.limitPrice ?? 0) * remaining * 100 : null;
+            return (
+              <tr
+                key={`o-${o.orderId}`}
+                className="cursor-pointer border-b border-dashed border-border last:border-0 transition-colors hover:bg-muted/50"
+                onClick={() => onEditOrder(o)}
+                title="Working order, not filled yet. Click to edit."
+              >
+                <td className="px-3 py-2 font-medium whitespace-nowrap">
+                  {orderLegLabel(o)}
+                  {remaining > 1 && <span className="opacity-75"> x{remaining}</span>}
+                  <span className="text-xs text-muted-foreground ml-1">({daysUntil(o.expiry)}d)</span>
+                  <span className="ml-1.5 rounded border border-dashed border-muted-foreground/50 px-1 text-[10px] font-normal uppercase tracking-wide text-muted-foreground">
+                    order
+                  </span>
+                </td>
+                <td colSpan={4} className="px-3 py-2 text-right text-xs whitespace-nowrap tabular-nums text-muted-foreground">
+                  {o.action === "SELL" ? "Sell" : "Buy"} to open {remaining} @ {formatCurrency(o.limitPrice ?? 0)} {o.orderType}
+                  {o.tif && <> · {o.tif}</>}
+                  {o.filledQuantity > 0 && <> · {o.filledQuantity}/{o.quantity} filled</>}
+                  {o.status && <> · {o.status}</>}
+                </td>
+                <td
+                  className="px-3 py-2 text-right tabular-nums text-muted-foreground"
+                  title="Premium kept if the order fills and the option expires worthless. Not in the total."
+                >
+                  {premiumIfWorthless != null ? `+${formatCurrency(premiumIfWorthless)}` : "—"}
+                </td>
+                <td className="px-2 py-2 text-right">
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    className="h-6 px-2 text-xs"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onEditOrder(o);
+                    }}
+                  >
+                    Edit
+                  </Button>
+                </td>
+              </tr>
+            );
+          })}
         </tbody>
         {hasProjected && (
           <tfoot>

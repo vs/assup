@@ -21,9 +21,16 @@ import { OpenOrder as IBOpenOrder, Contract, SecType, OptionType } from "@stoqey
 const router = Router();
 
 /**
+ * Orders placed by hand in TWS reach the API with orderId 0: they are not bound
+ * to this client, so TWS cannot modify or cancel them by id.
+ */
+const TWS_ONLY_ORDER_ERROR =
+  "Order ID 0 means the order was placed directly in TWS and is not bound to the API. Modify or cancel it in TWS.";
+
+/**
  * Enrich an IBKR order with asset class information
  */
-function enrichOrder(
+export function enrichOrder(
   order: IBOpenOrder,
   assignmentMap: Awaited<ReturnType<typeof assignmentService.getAssignmentMap>>
 ): Order {
@@ -35,6 +42,11 @@ function enrichOrder(
   const assignment = assignmentMap.get(getSecurityKey(symbol, assignmentSecType));
   const quantity = order.order?.totalQuantity || 0;
   const limitPrice = order.order?.lmtPrice || 0;
+  const isOption = secType === "OPT";
+  const rawExpiry = contract?.lastTradeDateOrContractMonth;
+  const expiry = isOption && rawExpiry && /^\d{8}$/.test(rawExpiry)
+    ? `${rawExpiry.slice(0, 4)}-${rawExpiry.slice(4, 6)}-${rawExpiry.slice(6, 8)}`
+    : undefined;
 
   return {
     orderId: order.orderId || 0,
@@ -43,10 +55,13 @@ function enrichOrder(
     conId: contract?.conId || 0,
     secType,
     right: getOptionRight(contract || {}),
+    strike: isOption ? contract?.strike : undefined,
+    expiry,
     action: order.order?.action as "BUY" | "SELL",
     quantity,
     orderType: order.order?.orderType || "",
     limitPrice,
+    tif: order.order?.tif || undefined,
     status: order.orderState?.status || "",
     filledQuantity: order.order?.filledQuantity || 0,
     avgFillPrice: order.orderStatus?.avgFillPrice || 0,
@@ -374,6 +389,10 @@ router.put(
       res.status(400).json({ error: "Invalid order ID" });
       return;
     }
+    if (orderId === 0) {
+      res.status(400).json({ error: TWS_ONLY_ORDER_ERROR });
+      return;
+    }
 
     const { limitPrice, quantity, tif } = req.body;
 
@@ -419,6 +438,10 @@ router.delete(
     const orderId = parseInt(req.params.id, 10);
     if (isNaN(orderId)) {
       res.status(400).json({ error: "Invalid order ID" });
+      return;
+    }
+    if (orderId === 0) {
+      res.status(400).json({ error: TWS_ONLY_ORDER_ERROR });
       return;
     }
 

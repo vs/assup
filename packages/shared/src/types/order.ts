@@ -12,10 +12,16 @@ export interface Order {
   conId: number;
   secType: string;
   right?: OptionRight;
+  /** Option strike (options only) */
+  strike?: number;
+  /** Option expiry as YYYY-MM-DD (options only) */
+  expiry?: string;
   action: "BUY" | "SELL";
   quantity: number;
   orderType: string;
   limitPrice?: number;
+  /** Time in force as TWS reports it (e.g. "DAY", "GTC") */
+  tif?: string;
   status: string;
   filledQuantity: number;
   avgFillPrice: number;
