@@ -1,4 +1,6 @@
-import { describe, it, expect, vi } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import type { Server } from "node:http";
+import type { AddressInfo } from "node:net";
 
 vi.mock("../../services/ibkr.js", () => ({
   ibkrService: {
@@ -18,7 +20,9 @@ vi.mock("../../services/sse.js", () => ({ sseService: {} }));
 vi.mock("../../services/ironCondor.service.js", () => ({ placeComboOrder: vi.fn() }));
 vi.mock("../../services/quotes/index.js", () => ({ quoteHub: {}, quoteKey: vi.fn() }));
 
-import { enrichOrder } from "../../routes/orders.js";
+import ordersRouter, { enrichOrder } from "../../routes/orders.js";
+import { ibkrService } from "../../services/ibkr.js";
+import { createTestApp } from "../research/helpers/test-app.js";
 
 const emptyAssignments = new Map() as any;
 
@@ -73,3 +77,38 @@ describe("enrichOrder", () => {
   });
 });
 
+describe("orders placed directly in TWS (orderId 0)", () => {
+  let server: Server;
+  let baseUrl: string;
+
+  beforeEach(async () => {
+    vi.clearAllMocks();
+    server = createTestApp({ path: "/api/orders", router: ordersRouter }).listen(0);
+    await new Promise<void>((resolve) => server.once("listening", resolve));
+    baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  });
+
+  afterEach(async () => {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  });
+
+  it("refuses to modify them and says to use TWS", async () => {
+    const res = await fetch(`${baseUrl}/api/orders/0`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ limitPrice: 0.2, quantity: 1, tif: "GTC" }),
+    });
+
+    expect(res.status).toBe(400);
+    expect((await res.json()).error).toMatch(/placed directly in TWS/);
+    expect(ibkrService.modifyOrder).not.toHaveBeenCalled();
+  });
+
+  it("refuses to cancel them and says to use TWS", async () => {
+    const res = await fetch(`${baseUrl}/api/orders/0`, { method: "DELETE" });
+
+    expect(res.status).toBe(400);
+    expect((await res.json()).error).toMatch(/placed directly in TWS/);
+    expect(ibkrService.cancelOrder).not.toHaveBeenCalled();
+  });
+});

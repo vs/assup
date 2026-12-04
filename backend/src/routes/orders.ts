@@ -21,6 +21,13 @@ import { OpenOrder as IBOpenOrder, Contract, SecType, OptionType } from "@stoqey
 const router = Router();
 
 /**
+ * Orders placed by hand in TWS reach the API with orderId 0: they are not bound
+ * to this client, so TWS cannot modify or cancel them by id.
+ */
+const TWS_ONLY_ORDER_ERROR =
+  "Order ID 0 means the order was placed directly in TWS and is not bound to the API. Modify or cancel it in TWS.";
+
+/**
  * Enrich an IBKR order with asset class information
  */
 export function enrichOrder(
@@ -382,6 +389,10 @@ router.put(
       res.status(400).json({ error: "Invalid order ID" });
       return;
     }
+    if (orderId === 0) {
+      res.status(400).json({ error: TWS_ONLY_ORDER_ERROR });
+      return;
+    }
 
     const { limitPrice, quantity, tif } = req.body;
 
@@ -427,6 +438,10 @@ router.delete(
     const orderId = parseInt(req.params.id, 10);
     if (isNaN(orderId)) {
       res.status(400).json({ error: "Invalid order ID" });
+      return;
+    }
+    if (orderId === 0) {
+      res.status(400).json({ error: TWS_ONLY_ORDER_ERROR });
       return;
     }
 
