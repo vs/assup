@@ -19,6 +19,11 @@ interface ClosePositionDialogProps {
   onOpenChange: (open: boolean) => void;
   position: CurrentOptionPosition | null;
   existingOrder?: Order | null;
+  /**
+   * The order is not tied to an open position (e.g. a sell-to-open order):
+   * `position` only describes the contract, and its cost basis is not used.
+   */
+  orderOnly?: boolean;
   onOrderPlaced?: () => void;
 }
 
@@ -27,6 +32,7 @@ export function ClosePositionDialog({
   onOpenChange,
   position,
   existingOrder,
+  orderOnly = false,
   onOrderPlaced,
 }: ClosePositionDialogProps) {
   const [quantity, setQuantity] = useState(1);
@@ -47,9 +53,12 @@ export function ClosePositionDialog({
   const shownQuote = liveQuote ?? quote;
 
   const isModifyMode = !!existingOrder;
+  // Orders placed by hand in TWS arrive with orderId 0 and cannot be changed through the API
+  const isTwsOnlyOrder = existingOrder?.orderId === 0;
 
-  // Closing a short position = BUY, closing a long position = SELL
-  const action = position && position.quantity < 0 ? "BUY" : "SELL";
+  // An existing order keeps its own side; otherwise closing a short position = BUY,
+  // closing a long position = SELL
+  const action = existingOrder?.action ?? (position && position.quantity < 0 ? "BUY" : "SELL");
 
   // Reset state and fetch quote when dialog opens
   useEffect(() => {
@@ -58,7 +67,8 @@ export function ClosePositionDialog({
       setSuccess(null);
       setQuote(null);
       setQuoteError(null);
-      setTif("DAY");
+      // Modifying keeps the order's own time in force unless the user changes it
+      setTif(existingOrder?.tif === "GTC" ? "GTC" : "DAY");
 
       // In modify mode, pre-fill from existing order
       if (existingOrder) {
@@ -187,7 +197,8 @@ export function ClosePositionDialog({
 
   // For buy-to-close (closing a short): compute profit from the trade
   // avgCost from IBKR is per-contract (includes 100x multiplier)
-  const isBuyToClose = action === "BUY";
+  const isBuyToClose = action === "BUY" && !orderOnly;
+  const isBuyOrderOnly = action === "BUY" && orderOnly;
   const closeCostPerContract = limitPrice * 100;
   const profitPerContract = isBuyToClose ? position.avgCost - closeCostPerContract : 0;
   const totalProfit = isBuyToClose ? profitPerContract * quantity : 0;
@@ -213,11 +224,13 @@ export function ClosePositionDialog({
     <Dialog open={open} onOpenChange={handleClose}>
       <DialogContent className="sm:max-w-md">
         <DialogHeader>
-          <DialogTitle>{isModifyMode ? "Adjust Order" : "Close Position"}</DialogTitle>
+          <DialogTitle>{orderOnly ? "Edit Working Order" : isModifyMode ? "Adjust Order" : "Close Position"}</DialogTitle>
           <DialogDescription>
-            {isModifyMode
-              ? "Modify the limit price or quantity of your existing order"
-              : `Place a LIMIT ${action.toLowerCase()} order to close this option position`}
+            {orderOnly
+              ? `This ${action.toLowerCase()} order has not filled yet. Change its limit price, quantity or time in force, or cancel it.`
+              : isModifyMode
+                ? "Modify the limit price or quantity of your existing order"
+                : `Place a LIMIT ${action.toLowerCase()} order to close this option position`}
           </DialogDescription>
         </DialogHeader>
 
@@ -321,7 +334,14 @@ export function ClosePositionDialog({
 
           {/* Total cost + metrics */}
           <div className="p-3 rounded-md bg-primary/10">
-            {isBuyToClose ? (
+            {isBuyOrderOnly ? (
+              <div className="text-center">
+                <div className="text-sm text-muted-foreground">Total Cost (Debit)</div>
+                <div className="text-xl font-bold">
+                  {formatCurrency(totalCost, { maximumFractionDigits: 2 })}
+                </div>
+              </div>
+            ) : isBuyToClose ? (
               <>
                 <div className="grid grid-cols-2 gap-4 text-center">
                   <div>
@@ -370,6 +390,13 @@ export function ClosePositionDialog({
             )}
           </div>
 
+          {isTwsOnlyOrder && (
+            <div className="rounded-md bg-amber-500/10 p-2 text-xs text-amber-700 dark:text-amber-400">
+              This order was placed directly in TWS and is not bound to the API, so it can't be
+              changed here. Modify or cancel it in TWS.
+            </div>
+          )}
+
           {/* Error message */}
           {error && (
             <div className="p-3 rounded-md bg-destructive/10 text-destructive text-sm">
@@ -392,7 +419,7 @@ export function ClosePositionDialog({
                 type="button"
                 variant="destructive"
                 onClick={handleCancelOrder}
-                disabled={placing || cancelling}
+                disabled={placing || cancelling || isTwsOnlyOrder}
               >
                 {cancelling ? "Cancelling..." : "Cancel Order"}
               </Button>
@@ -405,7 +432,7 @@ export function ClosePositionDialog({
             <Button
               type="button"
               onClick={handlePlaceOrder}
-              disabled={placing || cancelling || quantity < 1 || limitPrice <= 0}
+              disabled={placing || cancelling || isTwsOnlyOrder || quantity < 1 || limitPrice <= 0}
             >
               {placing
                 ? (isModifyMode ? "Modifying..." : "Placing...")
