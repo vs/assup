@@ -23,7 +23,7 @@ const router = Router();
 /**
  * Enrich an IBKR order with asset class information
  */
-function enrichOrder(
+export function enrichOrder(
   order: IBOpenOrder,
   assignmentMap: Awaited<ReturnType<typeof assignmentService.getAssignmentMap>>
 ): Order {
@@ -35,6 +35,11 @@ function enrichOrder(
   const assignment = assignmentMap.get(getSecurityKey(symbol, assignmentSecType));
   const quantity = order.order?.totalQuantity || 0;
   const limitPrice = order.order?.lmtPrice || 0;
+  const isOption = secType === "OPT";
+  const rawExpiry = contract?.lastTradeDateOrContractMonth;
+  const expiry = isOption && rawExpiry && /^\d{8}$/.test(rawExpiry)
+    ? `${rawExpiry.slice(0, 4)}-${rawExpiry.slice(4, 6)}-${rawExpiry.slice(6, 8)}`
+    : undefined;
 
   return {
     orderId: order.orderId || 0,
@@ -43,10 +48,13 @@ function enrichOrder(
     conId: contract?.conId || 0,
     secType,
     right: getOptionRight(contract || {}),
+    strike: isOption ? contract?.strike : undefined,
+    expiry,
     action: order.order?.action as "BUY" | "SELL",
     quantity,
     orderType: order.order?.orderType || "",
     limitPrice,
+    tif: order.order?.tif || undefined,
     status: order.orderState?.status || "",
     filledQuantity: order.order?.filledQuantity || 0,
     avgFillPrice: order.orderStatus?.avgFillPrice || 0,
